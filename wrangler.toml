@@ -1,0 +1,20 @@
+# إعدادات Cloudflare Worker — laclarc-bot
+# النشر تلقائي عبر Workers Builds عند كل push إلى main
+
+# الاسم يجب أن يطابق الـ Worker الحالي المرتبط بـ bot.laclarc.com
+name = "laclarc-bot"
+main = "worker.js"
+compatibility_date = "2024-12-01"
+
+[vars]
+# اختياري: معرف صفحة Laclarc (الكود يستنتجه من post_id إن تُرك فارغاً)
+PAGE_ID = ""
+
+# صفحة إرشادات حذف البيانات (تُرجع مع confirmation_code في Data Deletion Callback)
+DATA_DELETION_URL = "https://laclarc.com/privacy"
+
+# الأسرار لا توضع هنا أبداً — تُضاف في Cloudflare:
+# Workers & Pages → laclarc-bot → Settings → Variables and Secrets → Add (نوع: Secret)
+#   META_APP_SECRET      = App Secret من App Dashboard > Settings > Basic
+#   META_VERIFY_TOKEN    = نص عشوائي (openssl rand -hex 32) — نفسه يُدخل في إعدادات الـ webhook بMeta
+#   PAGE_ACCESS_TOKEN    = توكن صفحة طويل العمر (الشرح في README.md)

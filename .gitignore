@@ -1,0 +1,8 @@
+# الأسرار لا ترفع أبداً
+.env
+.env*
+*.secret
+secrets.txt
+verify-token.txt
+node_modules/
+.wrangler/
