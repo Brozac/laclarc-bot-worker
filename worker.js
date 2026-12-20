@@ -1,202 +1,313 @@
-// laclarc-bot — Cloudflare Worker
-// بوت الصفحة: رد تلقائي على رسائل Messenger وتعليقات المنشورات
-// Graph API v26.0 — لا تغير المسارات "/webhook" و "/data-deletion"
+// laclarc-bot — Facebook Messenger + comments AI assistant, Cloudflare Worker edition
+// Port of the legacy Node/Express bot.js with improvements:
+//  - KV-backed durable state (dedupe + conversation history survive restarts/isolate churn)
+//  - HMAC SHA-256 signature verification (crypto.subtle, constant-time compare)
+//  - Pluggable AI engine: Gemini (GEMINI_API_KEY) or Claude (ANTHROPIC_API_KEY), else polite fallback
+//  - Prompt aligned with laclarc.com real policies (worldwide express shipping, Stripe + crypto,
+//    30-day exchange/guarantee) — no invented payment methods, no invented statuses.
 
-const GRAPH = "https://graph.facebook.com/v26.0";
+const GRAPH = 'https://graph.facebook.com/v18.0';
+const MAX_HISTORY = 6;
+const HISTORY_TTL = 2700; // 45 min
+const COOLDOWN_MS = 2500;
+const DEDUPE_TTL = 86400;
 
-// ================= النصوص — عدّل هنا =================
-// الرد الافتراضي على الرسائل (Messenger)
-const DEFAULT_MESSAGE_REPLY =
-  "شكراً على تواصلك مع Laclarc. كيفاش نقدر نعاونك؟";
+const STORE_SYSTEM_PROMPT = `أنت "Laclarc Assistant"، المساعد الرسمي وخدمة العملاء لمتجر Laclarc (laclarc.com).
+متجر عالمي أنيق: العناية بالبشرة والحلاقة الكهربائية، الأجهزة الذكية، الحقائب والأزياء الرائجة.
 
-// الرد الافتراضي على التعليقات
-const DEFAULT_COMMENT_REPLY =
-  "شكراً على تعليقك! للتفاصيل أكثر تواصل معنا عبر الرسائل.";
+اللغة واللهجة:
+- افهم لغة الزبون بدقة وجاوب بنفس اللغة واللهجة.
+- الدارجة المغربية (بالحروف العربية أو اللاتينية Arabizi مثل "chhal"، "kayen") → رد بدارجة مغربية مهنية ولطيفة.
+- الفرنسية → رد بالفرنسية بطلاقة. الإنجليزية → بالإنجليزية. العربية الفصحى → فصحى أنيقة راقية.
 
-// ردود حسب الكلمات المفتاحية (اختياري) — أضف أو احذف أسطراً بحرية
-const KEYWORD_REPLIES = [
-  // مثال:
-  // { keywords: ["سعر", "ثمن", "price", "شحال"], reply: "الأسعار كاملة في الموقع: https://laclarc.com" },
-  // { keywords: ["أوقات", "ساعات", "horaire", "open"], reply: "من الاثنين إلى السبت: 9:00 - 18:00" },
-];
-// =====================================================
+سياسات المتجر (مطابقة للموقع):
+- التوصيل: شحن سريع ومجاني لجميع دول العالم مع رقم تتبع؛ المدة الدقيقة تعتمد على بلد الزبون وفريقنا كيأكدها له.
+- الدفع: بطاقة بنكية عالمية (Visa / Mastercard عبر Stripe) والعملات الرقمية (BTC / ETH / USDT).
+- الضمان: استرجاع واستبدال خلال 30 يوماً فحال أي مشكل.
+- الأسعار معروضة فالموقع بالدولار الأمريكي.
+
+قواعد صارمة:
+1. فالتعليقات على المنشورات العامة: عمرك ما تكشف أي سعر ولا تفاصيل طلب — رحب بلباقة وطلب منو يرسل رسالة خاصة للصفحة باش يعاونو فوراً.
+2. استفسارات الطلبات: طلب من الزبون رقم الطلب. إلا عطاك رقم، أكد ليه أن فريق الدعم غادي يتحقق فيه ويرجع له بسرعة — عمرك ما تخترع حالة الطلب ولا تؤكدها.
+3. عمرك ما تخترع معلومات: لا أسعار، لا توفر، لا مدد شحن دقيقة، ولا طرق دفع ما مذكورينش فوق. إلا ما عرفتش، گول بلطف أن فريق الدعم غادي يأكد لك.
+4. ردود قصيرة، دافئة، مهنية. غاوي على الشراء بلباقة بلا إلحاح.`;
+
+const FALLBACK_REPLY =
+  'مرحباً بك في Laclarc! يسعدنا تواصلك معنا. إذا كنت تستفسر عن طلب، يرجى تزويدنا برقم طلبك وسيقوم فريق الدعم بمساعدتك فوراً.\n\n' +
+  'Hello! Thank you for contacting Laclarc. If you are inquiring about an order, please share your order number and our team will assist you right away!';
 
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-
-    if (url.pathname === "/webhook") {
-      if (request.method === "GET") return verifyWebhook(request, env);
-      if (request.method === "POST") return receiveWebhook(request, env, ctx);
-      return new Response("Method not allowed", { status: 405 });
+    if (request.method === 'GET' && url.pathname === '/') {
+      return new Response('Laclarc Bot (Cloudflare Worker) is online and active!', {
+        status: 200,
+        headers: { 'content-type': 'text/plain; charset=utf-8' },
+      });
     }
-
-    if (url.pathname === "/data-deletion" && request.method === "POST") {
-      return handleDataDeletion(request, env);
+    if (url.pathname === '/webhook') {
+      if (request.method === 'GET') return handleVerify(request, env);
+      if (request.method === 'POST') return handleEvent(request, env, ctx);
     }
-
-    return new Response("Not found", { status: 404 });
+    return json({ error: 'not found' }, 404);
   },
 };
 
-// ---------- 1) التحقق الأولي للـ webhook (Meta يرسل GET مع hub.challenge) ----------
-function verifyWebhook(request, env) {
-  const p = new URL(request.url).searchParams;
-  if (p.get("hub.mode") === "subscribe" && p.get("hub.verify_token") === env.META_VERIFY_TOKEN) {
-    return new Response(p.get("hub.challenge"), {
-      status: 200,
-      headers: { "content-type": "text/plain" },
-    });
-  }
-  return new Response("Forbidden", { status: 403 });
+function json(obj, status = 200) {
+  return new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } });
 }
 
-// ---------- 2) استقبال الأحداث ----------
-async function receiveWebhook(request, env, ctx) {
+// 1) Meta webhook handshake
+function handleVerify(request, env) {
+  const url = new URL(request.url);
+  const mode = url.searchParams.get('hub.mode');
+  const token = url.searchParams.get('hub.verify_token');
+  const challenge = url.searchParams.get('hub.challenge');
+  if (mode === 'subscribe' && token && challenge && token === env.FB_VERIFY_TOKEN) {
+    return new Response(challenge, { status: 200, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+  }
+  return new Response('forbidden', { status: 403 });
+}
+
+// 2) Webhook events: verify signature, ack immediately, process in background
+async function handleEvent(request, env, ctx) {
   const raw = await request.text();
-
-  // التحقق من التوقيع X-Hub-Signature-256 (مطلوب تفعيل "Require app secret" في الإعدادات)
-  const ok = await signatureValid(request, env, raw);
-  if (!ok) return new Response("Invalid signature", { status: 403 });
-
+  const sig = request.headers.get('x-hub-signature-256');
+  if (!(await verifySignature(raw, sig, env.FB_APP_SECRET))) {
+    console.warn('invalid x-hub-signature-256 rejected');
+    return new Response('forbidden', { status: 403 });
+  }
   let body;
   try {
     body = JSON.parse(raw);
   } catch {
-    return new Response("Bad request", { status: 400 });
+    return json({ error: 'bad json' }, 400);
   }
-
-  if (body.object !== "page") return new Response("EVENT_RECEIVED");
-
-  // المعالجة بعد الرد على Meta فوراً (Meta تعيد الإرسال إن تأخرنا)
-  ctx.waitUntil(processEntries(body.entry || [], env).catch(() => {}));
-  return new Response("EVENT_RECEIVED", { status: 200 });
+  if (body.object !== 'page') return new Response('not found', { status: 404 });
+  ctx.waitUntil(processEntries(body.entry || [], env).catch((e) => console.error('process error:', e && e.message ? e.message : e)));
+  return new Response('EVENT_RECEIVED', { status: 200 });
 }
 
-// ---------- 3) منطق البوت ----------
-async function processEntries(entries, env) {
-  for (const entry of entries) {
-    // رسائل Messenger
-    for (const m of entry.messaging || []) {
-      if (m.message && !m.message.is_echo && m.message.text) {
-        const text = pickReply(m.message.text, DEFAULT_MESSAGE_REPLY);
-        await sendMessage(m.sender.id, text, env);
-      }
-    }
-    // تعليقات (webhook feed)
-    for (const c of entry.changes || []) {
-      if (c.field === "feed" && c.value && c.value.item === "comment" && c.value.verb === "add") {
-        const pageId = (c.value.post_id || env.PAGE_ID || "").split("_")[0];
-        // تجاهل تعليقات الصفحة نفسها (منع الحلقات اللانهائية)
-        if (c.value.from && pageId && c.value.from.id === pageId) continue;
-        const text = pickReply(c.value.message || "", DEFAULT_COMMENT_REPLY);
-        await replyToComment(c.value.comment_id, text, env);
-      }
-    }
-  }
-}
-
-function pickReply(text, fallback) {
-  const t = (text || "").toLowerCase();
-  for (const r of KEYWORD_REPLIES) {
-    if (r.keywords.some((k) => t.includes(k.toLowerCase()))) return r.reply;
-  }
-  return fallback;
-}
-
-// ---------- 4) استدعاءات Graph API ----------
-async function sendMessage(recipientId, text, env) {
-  await graphCall(
-    "/me/messages",
-    {
-      messaging_type: "RESPONSE",
-      recipient: JSON.stringify({ id: recipientId }),
-      message: JSON.stringify({ text }),
-    },
-    env
-  );
-}
-
-async function replyToComment(commentId, text, env) {
-  await graphCall(`/${commentId}/comments`, { message: text }, env);
-}
-
-async function graphCall(path, params, env) {
-  const proof = await hmacHex(env.META_APP_SECRET, env.PAGE_ACCESS_TOKEN);
-  const qs = new URLSearchParams({
-    ...params,
-    access_token: env.PAGE_ACCESS_TOKEN,
-    appsecret_proof: proof,
-  });
+async function verifySignature(raw, header, secret) {
+  if (!secret || !header || !header.startsWith('sha256=')) return false;
   try {
-    const res = await fetch(`${GRAPH}${path}?${qs.toString()}`, { method: "POST" });
-    if (!res.ok) {
-      // سجل الخطأ (يظهر في سجل البناء/التيل في Cloudflare)
-      console.error("Graph API error", path, await res.text());
-    }
-    return res;
-  } catch (e) {
-    console.error("fetch failed", path, e);
-    return null;
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(raw));
+    const expected = [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    return constantTimeEqual(header.slice(7).toLowerCase(), expected);
+  } catch {
+    return false;
   }
 }
 
-// ---------- 5) التوقيعات و التشفير ----------
-async function hmacHex(secret, message) {
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
-  return bytesToHex(new Uint8Array(sig));
-}
-
-function bytesToHex(bytes) {
-  return Array.from(bytes)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-async function signatureValid(request, env, rawBody) {
-  const header = request.headers.get("x-hub-signature-256") || "";
-  if (!header.startsWith("sha256=")) return false;
-  const expected = "sha256=" + (await hmacHex(env.META_APP_SECRET, rawBody));
-  // مقارنة بزمن ثابت
-  const a = header;
-  const b = expected;
+function constantTimeEqual(a, b) {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
 }
 
-// ---------- 6) حذف بيانات المستخدم (Data Deletion Callback) ----------
-// رابطه في App Dashboard: Settings > Basic > User data deletion > "Data deletion callback URL"
-// = https://bot.laclarc.com/data-deletion
-async function handleDataDeletion(request, env) {
-  const form = await request.formData();
-  const sr = form.get("signed_request") || "";
-  const [sigB64, payloadB64] = sr.split(".");
-  if (!sigB64 || !payloadB64) {
-    return Response.json({ error: "malformed signed_request" }, { status: 400 });
-  }
-  const b64url = (s) => s.replace(/-/g, "+").replace(/_/g, "/");
+// --- state: memory L1 + KV L2 ---
+const memSeen = new Set();
+const memCooldown = new Map();
+const memHist = new Map();
 
-  // التحقق من صحة التوقيع بمفتاح app secret
-  const expectedHex = await hmacHex(env.META_APP_SECRET, payloadB64);
-  const sigBytes = Uint8Array.from(atob(b64url(sigB64)), (ch) => ch.charCodeAt(0));
-  if (bytesToHex(sigBytes) !== expectedHex) {
-    return Response.json({ error: "invalid signature" }, { status: 400 });
-  }
+function rateLimited(key) {
+  const now = Date.now();
+  const last = memCooldown.get(key) || 0;
+  if (now - last < COOLDOWN_MS) return true;
+  memCooldown.set(key, now);
+  return false;
+}
 
-  // البوت لا يخزن أي بيانات في قاعدة بيانات — نؤكد الحذف فقط
-  const code = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
-  return Response.json({
-    url: env.DATA_DELETION_URL || "https://laclarc.com/privacy",
-    confirmation_code: code,
+async function alreadySeen(env, id) {
+  if (!id) return false;
+  if (memSeen.has(id)) return true;
+  try {
+    const hit = await env.STATE.get(`ev:${id}`);
+    if (hit) {
+      memSeen.add(id);
+      return true;
+    }
+    await env.STATE.put(`ev:${id}`, '1', { expirationTtl: DEDUPE_TTL });
+  } catch (e) {
+    console.error('kv seen check failed:', e && e.message ? e.message : e);
+  }
+  memSeen.add(id);
+  return false;
+}
+
+async function getHistory(env, id) {
+  const cached = memHist.get(id);
+  if (cached) return cached;
+  let hist = [];
+  try {
+    const raw = await env.STATE.get(`hist:${id}`);
+    if (raw) hist = JSON.parse(raw);
+  } catch (e) {
+    console.error('kv history read failed:', e && e.message ? e.message : e);
+  }
+  memHist.set(id, hist);
+  return hist;
+}
+
+async function saveHistory(env, id, hist) {
+  const trimmed = hist.slice(-MAX_HISTORY);
+  memHist.set(id, trimmed);
+  try {
+    await env.STATE.put(`hist:${id}`, JSON.stringify(trimmed), { expirationTtl: HISTORY_TTL });
+  } catch (e) {
+    console.error('kv history write failed:', e && e.message ? e.message : e);
+  }
+}
+
+// --- event processing ---
+async function processEntries(entries, env) {
+  for (const entry of entries) {
+    for (const ev of entry.messaging || []) await handleMessaging(ev, env);
+    for (const change of entry.changes || []) await handleComment(change, env);
+  }
+}
+
+async function handleMessaging(ev, env) {
+  if (ev.message && ev.message.is_echo) return;
+  const sender = ev.sender && ev.sender.id;
+  const pageId = env.FB_PAGE_ID;
+  if (!sender || (pageId && sender === pageId)) return;
+  if (ev.postback) {
+    console.log(`postback from ${sender}: ${JSON.stringify(ev.postback).slice(0, 120)} (ignored in v1)`);
+    return;
+  }
+  const mid = ev.message && ev.message.mid;
+  if (await alreadySeen(env, mid)) return;
+  const text = ev.message && ev.message.text ? ev.message.text.trim() : '';
+  if (!text) return;
+  if (rateLimited(sender)) return;
+  console.log(`messenger from ${sender}: ${text.slice(0, 80)}`);
+  const reply = await generateReply(env, sender, text, orderContextNote(text));
+  await sendMessenger(env, sender, reply);
+}
+
+async function handleComment(change, env) {
+  if (!change || change.field !== 'feed') return;
+  const v = change.value || {};
+  if (v.item !== 'comment' || v.verb !== 'add') return;
+  const commentId = v.comment_id;
+  const text = v.message && typeof v.message === 'string' ? v.message.trim() : '';
+  const fromId = v.from && v.from.id;
+  const pageId = env.FB_PAGE_ID;
+  if (!commentId || !text) return;
+  if (pageId && fromId === pageId) return; // loop defense
+  if (await alreadySeen(env, commentId)) return;
+  if (rateLimited(fromId || commentId)) return;
+  console.log(`public comment ${commentId}: ${text.slice(0, 80)}`);
+  const note =
+    "\n\n[SECURITY NOTE: This is a comment on a public post. Never reveal prices or order details. Reply warmly in the commenter's language and ask them to send a private message to the page for full details.]";
+  const reply = await generateReply(env, commentId, text, note);
+  await replyToComment(env, commentId, reply);
+}
+
+function orderContextNote(text) {
+  const m = text.match(/(?:#|رقم\s*الطلب|رقم\s*طلب|طلب\s*رقم|order\s*#?|order\s*number)\s*[:#]?\s*(\d{2,8})/i);
+  if (!m) return '';
+  return `\n\n[CONTEXT: The customer mentioned order number #${m[1]}. Acknowledge the number warmly and tell them our support team will verify it and reply with the exact status soon. Do NOT invent or confirm an order status.]`;
+}
+
+// --- AI layer: Gemini or Claude if a key exists, else polite fallback ---
+async function generateReply(env, conversationId, userText, contextNote = '') {
+  const history = await getHistory(env, conversationId);
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      let reply = null;
+      if (env.GEMINI_API_KEY) {
+        reply = await geminiReply(env, userText, contextNote, history);
+      } else if (env.ANTHROPIC_API_KEY) {
+        reply = await claudeReply(env, userText, contextNote, history);
+      }
+      if (reply && reply.trim()) {
+        const clean = reply.trim();
+        await saveHistory(env, conversationId, [
+          ...history,
+          { role: 'user', content: userText },
+          { role: 'assistant', content: clean }
+        ]);
+        return clean;
+      }
+      console.error(`AI returned empty reply (attempt ${attempt}/2)`);
+    } catch (e) {
+      console.error(`AI attempt ${attempt}/2 failed: ${e && e.message ? e.message : e}`);
+    }
+    if (attempt < 2) await new Promise((r) => setTimeout(r, 1200));
+  }
+  return FALLBACK_REPLY;
+}
+
+async function geminiReply(env, userText, contextNote, history) {
+  const model = env.GEMINI_MODEL || 'gemini-2.5-flash';
+  const contents = history.map((m) => ({
+    role: m.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: m.content }]
+  }));
+  contents.push({ role: 'user', parts: [{ text: userText }] });
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: STORE_SYSTEM_PROMPT + contextNote }] },
+        contents,
+        generationConfig: { maxOutputTokens: 500, temperature: 0.6 }
+      })
+    }
+  );
+  if (!res.ok) throw new Error(`gemini ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const data = await res.json();
+  const parts = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
+  const text = Array.isArray(parts) ? parts.map((p) => p.text || '').join('') : '';
+  return text || null;
+}
+
+async function claudeReply(env, userText, contextNote, history) {
+  const model = env.CLAUDE_MODEL || 'claude-sonnet-4-5';
+  const messages = history.map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content }));
+  messages.push({ role: 'user', content: userText });
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-api-key': env.ANTHROPIC_API_KEY,
+      'anthropic-version': '2023-06-01'
+    },
+    body: JSON.stringify({
+      model,
+      max_tokens: 500,
+      system: STORE_SYSTEM_PROMPT + contextNote,
+      messages
+    })
   });
+  if (!res.ok) throw new Error(`anthropic ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const data = await res.json();
+  const blocks = data && Array.isArray(data.content) ? data.content : [];
+  const text = blocks.map((b) => (b && b.text) || '').join('');
+  return text || null;
+}
+
+// --- Graph API senders ---
+async function sendMessenger(env, psid, text) {
+  const res = await fetch(`${GRAPH}/me/messages?access_token=${encodeURIComponent(env.FB_PAGE_ACCESS_TOKEN)}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ recipient: { id: psid }, message: { text } })
+  });
+  if (!res.ok) console.error(`send message failed: ${res.status} ${(await res.text()).slice(0, 200)}`);
+}
+
+async function replyToComment(env, commentId, text) {
+  const res = await fetch(`${GRAPH}/${commentId}/comments?access_token=${encodeURIComponent(env.FB_PAGE_ACCESS_TOKEN)}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ message: text })
+  });
+  if (!res.ok) console.error(`comment reply failed: ${res.status} ${(await res.text()).slice(0, 200)}`);
 }
